@@ -70,6 +70,7 @@ import {
   type RedisValueCodec,
   type RedisValueFormat,
 } from "@/lib/redis/redisValuePresentation";
+import { buildRedisKeyCsv } from "@/lib/redis/redisExport";
 import { decompressRedisValue, decodeBase64RedisValue, decodePickle, decodeProtobuf, isGzipMagic, type RedisDecompressAlgorithm } from "@/lib/redis/codec";
 import { nextRedisSearchMatchIndex, REDIS_VALUE_SEARCH_MATCH_LIMIT, redisValueSearchStatus } from "@/lib/redis/redisValueSearch";
 import TextContentSearchBar from "@/components/common/TextContentSearchBar.vue";
@@ -119,6 +120,8 @@ const HASH_EAGER_DETAIL_BASE64_LIMIT = Math.ceil((64 * 1024) / 3) * 4;
 const REDIS_STREAM_MIN_ROW_HEIGHT = 96;
 const data = ref<RedisValue | null>(null);
 const loading = ref(false);
+const showExportDialog = ref(false);
+const exportFormat = ref<"json" | "csv">("json");
 /** The last failed read. Without it a failed first read leaves the panel empty. */
 const loadError = ref("");
 const downloadingLargeValue = ref(false);
@@ -2072,6 +2075,55 @@ function requestDeleteKey() {
   showDeleteConfirm.value = true;
 }
 
+function openExportDialog() {
+  if (!data.value) return;
+  exportFormat.value = "json";
+  showExportDialog.value = true;
+}
+
+function buildExportFileName(format: "json" | "csv"): string {
+  const connName = connectionStore?.getConfig(props.connectionId)?.name?.trim() || props.connectionId;
+  const safeConn = connName.replace(/[<>:"/\\|?*\u0000-\u001f]+/g, "_").slice(0, 40) || "redis";
+  const safeKey = (props.keyDisplay || "key").replace(/[<>:"/\\|?*\u0000-\u001f]+/g, "_").slice(0, 60);
+  return `${safeConn}-db${props.db}-${safeKey}.${format}`;
+}
+
+async function runExport() {
+  if (!data.value) return;
+  const format = exportFormat.value;
+  const body = format === "csv" ? buildRedisKeyCsv(data.value) : JSON.stringify(data.value, null, 2);
+  const filename = buildExportFileName(format);
+  try {
+    if (isTauriRuntime()) {
+      // Tauri's webview silently drops `<a download>`, so a click looks like
+      // nothing happens; go through the native save dialog + fs write instead,
+      // matching the pattern `downloadLargeValue` already uses in this file.
+      const [{ save }, { writeTextFile }] = await Promise.all([import("@tauri-apps/plugin-dialog"), import("@tauri-apps/plugin-fs")]);
+      const filterName = format === "csv" ? "CSV" : "JSON";
+      const path = await save({ defaultPath: filename, filters: [{ name: filterName, extensions: [format] }] });
+      if (!path) return;
+      await writeTextFile(path, body);
+    } else {
+      const mime = format === "csv" ? "text/csv;charset=utf-8" : "application/json";
+      const url = URL.createObjectURL(new Blob([body], { type: mime }));
+      try {
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    toast(t("redis.export.success"), 2500);
+    showExportDialog.value = false;
+  } catch (error) {
+    toast(errorMessage(error), 4000);
+  }
+}
+
 function openRenameKeyDialog() {
   if (!data.value || renamingKey.value) return;
   // Display text escapes backslashes and binary bytes. Prefer the original
@@ -3173,6 +3225,7 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
           <Button variant="ghost" size="icon" class="h-7 w-7 shrink-0" :disabled="isStringValueTruncated" :title="isStringValueTruncated ? t('redis.largeStringPreviewActionUnavailable') : t('redis.copyInsertStatement')" :aria-label="t('redis.copyInsertStatement')" @click="copyInsertStatement"
             ><ClipboardCopy class="h-3.5 w-3.5"
           /></Button>
+          <Button variant="ghost" size="icon" class="h-7 w-7 shrink-0" :title="t('redis.export.button')" :aria-label="t('redis.export.button')" data-redis-export-open @click="openExportDialog"><Download class="h-3.5 w-3.5" /></Button>
           <Button variant="ghost" size="icon" class="h-7 w-7 shrink-0" :title="t('redis.renameKey')" :aria-label="t('redis.renameKey')" @click="openRenameKeyDialog"><Pencil class="h-3.5 w-3.5" /></Button>
           <Button variant="ghost" size="icon" class="h-7 w-7 shrink-0 text-destructive" @click="requestDeleteKey"><Trash2 class="h-3.5 w-3.5" /></Button>
         </div>
@@ -4017,6 +4070,28 @@ useUpdateBlocker(() => (hasUnsavedRedisDraft.value || editingTtl.value || saving
     </div>
 
     <DangerConfirmDialog v-model:open="showDeleteConfirm" :message="t('dangerDialog.deleteMessage')" :details-text="deleteDetailsText" :sql="deleteSql" :confirm-label="t('dangerDialog.deleteConfirm')" @confirm="confirmDelete" />
+
+    <Dialog :open="showExportDialog" @update:open="showExportDialog = $event">
+      <DialogContent class="sm:max-w-[360px]">
+        <DialogHeader>
+          <DialogTitle>{{ t("redis.export.title") }}</DialogTitle>
+        </DialogHeader>
+        <label class="grid gap-1.5 text-xs font-medium">
+          <span>{{ t("redis.export.format") }}</span>
+          <select v-model="exportFormat" data-redis-export-format class="dbx-editor-font-family h-8 rounded-md border bg-background px-2 text-xs">
+            <option value="json">{{ t("redis.export.formatJson") }}</option>
+            <option value="csv">{{ t("redis.export.formatCsv") }}</option>
+          </select>
+        </label>
+        <DialogFooter>
+          <Button variant="ghost" @click="showExportDialog = false">{{ t("dangerDialog.cancel") }}</Button>
+          <Button data-redis-export-apply @click="runExport">
+            <Download class="h-4 w-4 mr-1" />
+            {{ t("redis.export.apply") }}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
 
     <Dialog :open="showRenameKeyDialog" @update:open="handleRenameKeyDialogOpenChange">
       <DialogContent class="sm:max-w-md" :show-close-button="!renamingKey" :style="editorFontFamilyStyle">
