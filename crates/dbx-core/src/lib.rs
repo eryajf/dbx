@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+// Core domain modules exposed by dbx-core.
 pub mod admin;
 pub mod ai;
 pub mod cc_switch;
