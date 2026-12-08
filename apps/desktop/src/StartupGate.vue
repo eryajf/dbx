@@ -13,7 +13,7 @@ import { initializePasswordViewerCapability } from "@/lib/security/passwordViewe
 
 // App setup installs listeners and instantiates business stores, so even its import
 // is deferred until authentication and the security migration have completed.
-// Keep startup gate lightweight so the loading indicator renders immediately.
+// Keep startup gate lightweight so the loading indicator renders immediatelyaa.
 const startupAsyncOptions = {
   loadingComponent: StartupLoading,
   errorComponent: StartupLoading,
