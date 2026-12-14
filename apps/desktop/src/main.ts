@@ -1,6 +1,7 @@
 // gcrelay 触发链路验证：本行仅为测试 GitHub PR → CNB CI 中继是否正常触发。
 // 改动内容为纯注释，不影响运行时行为，验证完成后可直接关闭本 PR。
 // 二次验证：追加一行注释，用于确认 PR 同步更新（synchronize）事件能再次触发 CI。
+// 三次验证：前后端多路径同时改动，用于确认多个 CNB 流水线域被一并触发。
 import { createApp } from "vue";
 import { createPinia } from "pinia";
 import "./styles/globals.css";

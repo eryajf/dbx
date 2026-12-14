@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+// gcrelay 触发验证：纯注释占位，不影响任何运行时行为。
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";

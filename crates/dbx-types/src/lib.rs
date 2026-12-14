@@ -1,3 +1,4 @@
+// gcrelay 触发验证：纯注释占位，不影响任何运行时行为。
 pub mod database_manifest;
 pub mod document;
 pub mod json;

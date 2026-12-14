@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gcrelay 触发验证：纯注释占位，不影响任何运行时行为。
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

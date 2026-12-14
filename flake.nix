@@ -1,3 +1,4 @@
+# gcrelay 触发验证：纯注释占位，不影响任何运行时行为。
 {
   description = "DBX - Open-source database management tool (Tauri 2 + Vue 3 + Rust)";
 
