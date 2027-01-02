@@ -457,7 +457,7 @@ import {
   normalizeAiConversationFontSize,
 } from "@/lib/ai/aiTypography";
 import { SETTINGS_SEARCH_DEFINITIONS, TOOLBAR_VISIBILITY_ITEMS, createShortcutSettingsSearchDefinitions, resolveSettingsCategory, resolveSettingsSearchEntries, searchSettings, visibleToolbarVisibilityItems, type SettingsCategory, type SettingsSearchEntry } from "@/lib/settings/settingsSearch";
-import { buildSettingsCategoryNav } from "@/lib/settings/settingsSearchCatalog";
+import { buildSettingsCategoryNav, createEnglishSettingsFallbackTranslator } from "@/lib/settings/settingsSearchCatalog";
 import { findSettingsSearchHighlightTarget } from "@/lib/settings/settingsSearchHighlight";
 import { LOCALE_OPTIONS } from "@/lib/app/localeOptions";
 import {
@@ -4588,8 +4588,11 @@ let settingsSearchHighlightAnimationHandler: ((event: AnimationEvent) => void) |
 const settingsSearchHighlightClasses = ["rounded-md", "bg-primary/5", "transition-[box-shadow,background-color]", "duration-200", "settings-search-highlight-breathe"];
 
 const settingsSearchCategoryLabels = computed(() => Object.fromEntries(settingsCategoryNav.value.map((category) => [category.value, category.label])) as Record<SettingsCategory, string>);
-const settingsSearchEntries = computed(() =>
-  resolveSettingsSearchEntries(
+const settingsSearchEntries = computed(() => {
+  const activeLocale = String(locale.value || "");
+  const fallbackTranslate = activeLocale === "en" ? undefined : createEnglishSettingsFallbackTranslator(settingsStore.editorSettings.shortcuts?.executeSql);
+  const fallbackCategoryLabels = fallbackTranslate ? (Object.fromEntries(buildSettingsCategoryNav(fallbackTranslate, isWeb).map((category) => [category.value, category.label])) as Record<SettingsCategory, string>) : undefined;
+  return resolveSettingsSearchEntries(
     [...SETTINGS_SEARCH_DEFINITIONS, ...createShortcutSettingsSearchDefinitions(SHORTCUT_DEFINITIONS)],
     {
       isWeb,
@@ -4599,8 +4602,10 @@ const settingsSearchEntries = computed(() =>
     },
     translateWithExecuteShortcut,
     settingsSearchCategoryLabels.value,
-  ),
-);
+    fallbackTranslate,
+    fallbackCategoryLabels,
+  );
+});
 const settingsSearchActive = computed(() => Boolean(settingsSearchQuery.value.trim()));
 const settingsSearchResults = computed(() => (settingsSearchActive.value ? searchSettings(settingsSearchEntries.value, settingsSearchQuery.value, currentLocale(), Infinity) : []));
 const settingsSearchVisible = computed(() => settingsSearchOpen.value && settingsSearchActive.value);
@@ -4627,9 +4632,12 @@ function clearSettingsSearchHighlight() {
   // picked (see findSettingsSearchHighlightTarget) partly because they already
   // carry classes from this list such as rounded-md; removing them blindly
   // would delete the element's own styling and leave a square-cornered border
-  // behind after the highlight is gone.
-  for (const highlightClass of settingsSearchHighlightClasses) {
-    if (!highlightedSettingsSearchOriginalClasses?.has(highlightClass)) highlightedSettingsSearchElement?.classList.remove(highlightClass);
+  // behind after the highlight is gone. When the target is searchRoot itself,
+  // Vue manages its highlight classes via settingsSearchTargetClass().
+  if (highlightedSettingsSearchOriginalClasses) {
+    for (const highlightClass of settingsSearchHighlightClasses) {
+      if (!highlightedSettingsSearchOriginalClasses.has(highlightClass)) highlightedSettingsSearchElement?.classList.remove(highlightClass);
+    }
   }
   highlightedSettingsSearchOriginalClasses = null;
   highlightedSettingsSearchElement = null;
@@ -4659,7 +4667,8 @@ async function focusSettingsSearchInput() {
 }
 
 function settingsSearchTargetClass(targetId: string): string {
-  return highlightedSettingsSearchTargetId.value === targetId ? "ring-2 ring-primary ring-offset-2 ring-offset-background transition-shadow" : "";
+  if (highlightedSettingsSearchTargetId.value !== targetId) return "";
+  return `ring-2 ring-primary ring-offset-2 ring-offset-background ${settingsSearchHighlightClasses.join(" ")}`;
 }
 
 function onSettingsCategoryClick(category: SettingsCategory) {
@@ -4741,12 +4750,16 @@ function highlightSettingsSearchTarget(result: SettingsSearchEntry, searchRoot: 
   target.scrollIntoView({ block: "center", behavior: "smooth" });
   clearSettingsSearchHighlight();
   if (target === searchRoot) {
+    // searchRoot binds reactive `:class="settingsSearchTargetClass(targetId)"`.
+    // Keep the highlight classes inside that reactive binding so Vue's patch
+    // does not overwrite `.settings-search-highlight-breathe` and orphan the ring.
     highlightedSettingsSearchTargetId.value = result.targetId;
+  } else {
+    // Remember the classes the target already owned so cleanup can remove only
+    // what the highlight added, never the element's original styling.
+    highlightedSettingsSearchOriginalClasses = new Set(target.classList);
+    target.classList.add(...settingsSearchHighlightClasses);
   }
-  // Remember the classes the target already owned so cleanup can remove only
-  // what the highlight added, never the element's original styling.
-  highlightedSettingsSearchOriginalClasses = new Set(target.classList);
-  target.classList.add(...settingsSearchHighlightClasses);
   highlightedSettingsSearchElement = target;
 
   if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
@@ -4757,6 +4770,9 @@ function highlightSettingsSearchTarget(result: SettingsSearchEntry, searchRoot: 
     if (event.animationName === "settings-search-highlight-breathe") clearSettingsSearchHighlight();
   };
   target.addEventListener("animationend", settingsSearchHighlightAnimationHandler);
+  // Fallback timer past the 3x900ms CSS animation so highlights can never get stuck
+  // if animationend does not fire (e.g. offscreen tab or interrupted animation).
+  settingsSearchHighlightTimer = window.setTimeout(clearSettingsSearchHighlight, 3000);
 }
 
 async function selectSettingsSearchResult(result: SettingsSearchEntry) {

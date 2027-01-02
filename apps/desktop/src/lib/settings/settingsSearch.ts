@@ -373,7 +373,7 @@ export const SETTINGS_SEARCH_DEFINITIONS: readonly SettingsSearchDefinition[] = 
   { id: "formatter-preview", category: "formatter", titleKey: "settings.sqlFormatterPreview", targetId: "formatter", route: { formatterMode: "form" }, keywordKeys: ["settings.sqlFormatterPreviewDialect", "settings.sqlFormatterPreviewSource"] },
   { id: "appearance-language", category: "appearance", titleKey: "settings.languageTitle", targetId: "appearance" },
   { id: "appearance-theme", category: "appearance", titleKey: "settings.theme", targetId: "appearance" },
-  { id: "appearance-color-theme", category: "appearance", titleKey: "settings.colorTheme", targetId: "appearance", keywordKeys: APP_CUSTOM_UI_COLOR_DEFS.map((item) => item.labelKey) },
+  { id: "appearance-color-theme", category: "appearance", titleKey: "settings.colorTheme", targetId: "appearance", keywordKeys: APP_CUSTOM_UI_COLOR_DEFS.map((item) => item.labelKey), keywordTexts: ["palette"] },
   { id: "appearance-ui-scale", category: "appearance", titleKey: "settings.uiScale", descriptionKey: "settings.uiScaleDescription", targetId: "appearance" },
   { id: "appearance-font-smoothing", category: "appearance", titleKey: "settings.fontSmoothing", descriptionKey: "settings.fontSmoothingDescription", targetId: "appearance" },
   { id: "appearance-ui-font", category: "appearance", titleKey: "settings.uiFontFamily", descriptionKey: "settings.uiFontFamilyDescription", targetId: "appearance" },
@@ -1191,7 +1191,14 @@ export const SETTINGS_SEARCH_DEFINITIONS: readonly SettingsSearchDefinition[] = 
   })),
 ];
 
-export function resolveSettingsSearchEntries(definitions: readonly SettingsSearchDefinition[], context: SettingsSearchContext, translate: Translate, categoryLabels: Readonly<Record<SettingsCategory, string>>): SettingsSearchEntry[] {
+export function resolveSettingsSearchEntries(
+  definitions: readonly SettingsSearchDefinition[],
+  context: SettingsSearchContext,
+  translate: Translate,
+  categoryLabels: Readonly<Record<SettingsCategory, string>>,
+  fallbackTranslate?: Translate,
+  fallbackCategoryLabels?: Readonly<Record<SettingsCategory, string>>,
+): SettingsSearchEntry[] {
   const categoryOrder = new Map(Array.from(context.visibleCategories, (category, index) => [category, index]));
 
   return definitions
@@ -1199,13 +1206,27 @@ export function resolveSettingsSearchEntries(definitions: readonly SettingsSearc
     .map((definition) => {
       const titleKey = (context.isWeb ? definition.webTitleKey : undefined) ?? definition.titleKey;
       const descriptionKey = (context.isWeb ? definition.webDescriptionKey : undefined) ?? definition.descriptionKey;
+      const title = titleKey ? translate(titleKey) : (definition.title ?? "");
+      const description = descriptionKey ? translate(descriptionKey) : "";
+      const categoryLabel = categoryLabels[definition.category];
+      const keywordParts = [...(definition.keywordKeys?.map(translate) ?? []), ...(definition.keywordTexts ?? [])];
+      if (fallbackTranslate) {
+        const seen = new Set([title, description, categoryLabel, ...keywordParts].filter(Boolean));
+        const fallbackCandidates = [fallbackCategoryLabels?.[definition.category] ?? "", titleKey ? fallbackTranslate(titleKey) : "", descriptionKey ? fallbackTranslate(descriptionKey) : "", ...(definition.keywordKeys?.map(fallbackTranslate) ?? [])];
+        for (const candidate of fallbackCandidates) {
+          if (candidate && !seen.has(candidate)) {
+            seen.add(candidate);
+            keywordParts.push(candidate);
+          }
+        }
+      }
       return {
         id: definition.id,
         category: definition.category,
-        title: titleKey ? translate(titleKey) : (definition.title ?? ""),
-        description: descriptionKey ? translate(descriptionKey) : "",
-        keywords: [...(definition.keywordKeys?.map(translate) ?? []), ...(definition.keywordTexts ?? [])].join("\n"),
-        categoryLabel: categoryLabels[definition.category],
+        title,
+        description,
+        keywords: keywordParts.join("\n"),
+        categoryLabel,
         targetId: definition.targetId ?? definition.category,
         shortcutId: definition.shortcutId,
         route: definition.route,

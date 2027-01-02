@@ -1,5 +1,6 @@
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
+import { getEnglishLocaleMessage } from "@/i18n";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { formatShortcutDisplay } from "@/lib/editor/shortcutDisplay";
@@ -39,13 +40,22 @@ export function createSettingsSearchTranslator(t: (key: string, params?: Record<
   return (key: string) => t(key, { shortcut: formattedExecuteShortcut });
 }
 
-export function buildSettingsSearchCatalog(options: { isWeb: boolean; hasSqlServerConnection: boolean; sqlServerSpaceConfirmsCompletionEnabled: boolean; translate: Translate }): {
+export function createEnglishSettingsFallbackTranslator(executeSqlShortcut?: string): Translate {
+  const formattedExecuteShortcut = formatShortcutDisplay(executeSqlShortcut || normalizeShortcutSettings().executeSql);
+  return (key: string) => {
+    const raw = getEnglishLocaleMessage(key);
+    return raw ? raw.replaceAll("{shortcut}", formattedExecuteShortcut) : "";
+  };
+}
+
+export function buildSettingsSearchCatalog(options: { isWeb: boolean; hasSqlServerConnection: boolean; sqlServerSpaceConfirmsCompletionEnabled: boolean; translate: Translate; fallbackTranslate?: Translate }): {
   categoryNav: SettingsCategoryNavItem[];
   categoryLabels: Record<SettingsCategory, string>;
   entries: SettingsSearchEntry[];
 } {
   const categoryNav = buildSettingsCategoryNav(options.translate, options.isWeb);
   const categoryLabels = Object.fromEntries(categoryNav.map((category) => [category.value, category.label])) as Record<SettingsCategory, string>;
+  const fallbackCategoryLabels = options.fallbackTranslate ? (Object.fromEntries(buildSettingsCategoryNav(options.fallbackTranslate, options.isWeb).map((category) => [category.value, category.label])) as Record<SettingsCategory, string>) : undefined;
   const entries = resolveSettingsSearchEntries(
     [...SETTINGS_SEARCH_DEFINITIONS, ...createShortcutSettingsSearchDefinitions(SHORTCUT_DEFINITIONS)],
     {
@@ -56,6 +66,8 @@ export function buildSettingsSearchCatalog(options: { isWeb: boolean; hasSqlServ
     },
     options.translate,
     categoryLabels,
+    options.fallbackTranslate,
+    fallbackCategoryLabels,
   );
   return { categoryNav, categoryLabels, entries };
 }
@@ -87,13 +99,16 @@ export function useSettingsSearchCatalog() {
 
   const catalog = computed(() => {
     // Establish reactive dependency on locale so entries rebuild on language switch.
-    void locale.value;
-    const translate = createSettingsSearchTranslator((key, params) => (params ? t(key, params) : t(key)), settingsStore.editorSettings.shortcuts?.executeSql);
+    const activeLocale = String(locale.value || "");
+    const executeSqlShortcut = settingsStore.editorSettings.shortcuts?.executeSql;
+    const translate = createSettingsSearchTranslator((key, params) => (params ? t(key, params) : t(key)), executeSqlShortcut);
+    const fallbackTranslate = activeLocale === "en" ? undefined : createEnglishSettingsFallbackTranslator(executeSqlShortcut);
     return buildSettingsSearchCatalog({
       isWeb,
       hasSqlServerConnection: hasSqlServerConnection.value,
       sqlServerSpaceConfirmsCompletionEnabled: settingsStore.editorSettings.sqlServerSpaceConfirmsCompletion,
       translate,
+      fallbackTranslate,
     });
   });
 

@@ -399,9 +399,16 @@ watch(globalSearchSettingsVersion, () => {
   showQuickFilters.value = getGlobalSearchShowQuickFilters();
   enabledSearchItemTypes.value = getGlobalSearchItemTypes();
   if (!showQuickFilters.value && hasInteractiveFilters.value) {
+    const hadKind = Boolean(interactiveFilters.value.kind);
     interactiveFilters.value = {};
+    if ((hadKind || !searchQuery.value.trim()) && activeCategory.value !== "all" && !contentMode.value) {
+      activeCategory.value = "all";
+    }
   } else if (interactiveFilters.value.kind && !isInteractiveKindEnabled(interactiveFilters.value.kind, enabledSearchItemTypes.value)) {
     interactiveFilters.value = { ...interactiveFilters.value, kind: undefined };
+    if (!searchQuery.value.trim() && activeCategory.value !== "all" && !contentMode.value) {
+      activeCategory.value = "all";
+    }
   }
   if (contentMode.value && enabledSearchItemTypes.value.content === false) {
     activeCategory.value = "all";

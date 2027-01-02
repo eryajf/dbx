@@ -119,5 +119,33 @@ describe("EditorSettingsDialog deep-link navigation", () => {
     expect(activeShortcutTabButton?.textContent?.trim()).toBe("快捷键");
     const highlighted = host.querySelector(".settings-search-highlight-breathe");
     expect(highlighted).not.toBeNull();
+
+    // Navigating to a section-level nested target (target === searchRoot, e.g. sync-s3)
+    // must keep the breathing animation class across Vue re-renders and clear the ring on animationend.
+    initialTab.value = "sync";
+    initialSearchEntry.value = {
+      id: "sync-s3",
+      category: "sync",
+      title: "S3 同步",
+      description: "",
+      categoryLabel: "同步",
+      targetId: "sync-s3",
+      route: { syncMethodTab: "s3" },
+    };
+    navigationRequestId.value = 3;
+    await settle();
+
+    const s3Section = host.querySelector<HTMLElement>('[data-settings-search-id="sync-s3"]');
+    expect(s3Section).not.toBeNull();
+    expect(s3Section?.classList.contains("settings-search-highlight-breathe")).toBe(true);
+    expect(s3Section?.classList.contains("ring-2")).toBe(true);
+
+    const endEvent = new Event("animationend") as AnimationEvent;
+    Object.defineProperty(endEvent, "animationName", { value: "settings-search-highlight-breathe" });
+    s3Section?.dispatchEvent(endEvent);
+    await nextTick();
+
+    expect(s3Section?.classList.contains("settings-search-highlight-breathe")).toBe(false);
+    expect(s3Section?.classList.contains("ring-2")).toBe(false);
   });
 });

@@ -199,10 +199,11 @@ const RULES = [
     to: 'v-if="(!isWeb || isEmbeddedShell) && mcpManagementTab === \'access\' && mcpTransportTab === \'stdio\'"',
   },
   {
-    file: "apps/desktop/src/components/editor/EditorSettingsDialog.vue",
+    file: "apps/desktop/src/lib/settings/settingsSearchCatalog.ts",
     name: "shell-hide-security-tab",
-    from: '...(isWeb ? [{ value: "security" as const, label: t("settings.securityTab") }] : []),',
-    to: '...((isWeb && !isEmbeddedShell) ? [{ value: "security" as const, label: t("settings.securityTab") }] : []),',
+    from: '...(isWeb ? [{ value: "security" as const, label: translate("settings.securityTab") }] : []),',
+    to:
+      '...((isWeb && !(typeof window !== "undefined" && Boolean((window as unknown as { __DBX_EMBEDDED_SHELL__?: boolean }).__DBX_EMBEDDED_SHELL__))) ? [{ value: "security" as const, label: translate("settings.securityTab") }] : []),',
   },
   // 外壳：关闭按钮 → 走应用自己的关闭确认流程（未保存 SQL / AI 运行 / 后台任务）
   {

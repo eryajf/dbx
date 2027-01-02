@@ -56,4 +56,38 @@ describe("GlobalSearchCategoryBar", () => {
     await nextTick();
     expect(host.querySelectorAll("[data-category-shortcut-badge]").length).toBe(0);
   });
+
+  it("compacts the shortcut hint label when result counts are visible", async () => {
+    const showCounts = ref(false);
+    const categories = [
+      { id: "all", label: "quickOpen.categoryAll", icon: Layers3 },
+      { id: "settings", label: "quickOpen.categorySettings", icon: Settings },
+    ];
+
+    host = document.createElement("div");
+    document.body.append(host);
+    app = createApp(
+      defineComponent({
+        setup: () => () =>
+          h(GlobalSearchCategoryBar, {
+            categories,
+            active: "all",
+            counts: { all: 5, settings: 2 },
+            showCounts: showCounts.value,
+          }),
+      }),
+    );
+    app.use(i18n);
+    app.mount(host);
+    await nextTick();
+
+    const hintEl = host.querySelector<HTMLElement>("div[title]");
+    expect(hintEl?.querySelector("kbd")).not.toBeNull();
+    expect(hintEl?.querySelector("span")).not.toBeNull();
+
+    showCounts.value = true;
+    await nextTick();
+    expect(hintEl?.querySelector("kbd")).not.toBeNull();
+    expect(hintEl?.querySelector("span")).toBeNull();
+  });
 });

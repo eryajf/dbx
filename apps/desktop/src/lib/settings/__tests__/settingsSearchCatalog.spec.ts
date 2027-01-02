@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildSettingsCategoryNav, buildSettingsSearchCatalog, createSettingsSearchTranslator, settingsSearchEntryToQuickOpenItem } from "@/lib/settings/settingsSearchCatalog";
+import { buildSettingsCategoryNav, buildSettingsSearchCatalog, createEnglishSettingsFallbackTranslator, createSettingsSearchTranslator, settingsSearchEntryToQuickOpenItem } from "@/lib/settings/settingsSearchCatalog";
 
 describe("settingsSearchCatalog", () => {
   const translate = (key: string) => key;
@@ -51,5 +51,34 @@ describe("settingsSearchCatalog", () => {
     expect(item.searchText).not.toContain("\n");
     expect(item.searchText).toContain("SQL 格式化");
     expect(item.searchText).toContain("formatter");
+  });
+
+  it("indexes English fallback labels and palette/formatter aliases alongside localized labels", () => {
+    const zhMap: Record<string, string> = {
+      "settings.appearanceTab": "外观",
+      "settings.sqlFormatterTab": "SQL 格式化",
+      "settings.colorTheme": "配色主题",
+    };
+    const fallbackTranslate = createEnglishSettingsFallbackTranslator();
+    const catalog = buildSettingsSearchCatalog({
+      isWeb: false,
+      hasSqlServerConnection: false,
+      sqlServerSpaceConfirmsCompletionEnabled: false,
+      translate: (key) => zhMap[key] ?? key,
+      fallbackTranslate,
+    });
+
+    const colorTheme = catalog.entries.find((entry) => entry.id === "appearance-color-theme");
+    expect(colorTheme?.title).toBe("配色主题");
+    expect(colorTheme?.keywords).toContain("Color Theme");
+    expect(colorTheme?.keywords).toContain("palette");
+
+    const formatter = catalog.entries.find((entry) => entry.id === "formatter");
+    expect(formatter?.title).toBe("SQL 格式化");
+    expect(formatter?.keywords).toContain("SQL Formatter");
+
+    const quickOpenItem = settingsSearchEntryToQuickOpenItem(colorTheme!);
+    expect(quickOpenItem.searchText?.toLowerCase()).toContain("palette");
+    expect(quickOpenItem.searchText?.toLowerCase()).toContain("color theme");
   });
 });

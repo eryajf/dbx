@@ -170,4 +170,13 @@ export function nextLocale(current: Locale): Locale {
   return supportedLocales[nextIndex];
 }
 
+export function getEnglishLocaleMessage(key: string): string {
+  let current: unknown = en;
+  for (const segment of key.split(".")) {
+    if (!current || typeof current !== "object" || !(segment in current)) return "";
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return typeof current === "string" ? current : "";
+}
+
 export default i18n;

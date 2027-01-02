@@ -36,18 +36,18 @@ function formatBadgeCount(count: number | undefined): string {
 </script>
 
 <template>
-  <div class="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b bg-muted/20 px-4 pt-2.5 pb-2">
+  <div class="flex shrink-0 items-center overflow-x-auto border-b bg-muted/20 pt-2.5 pb-2" :class="props.showCounts ? 'gap-1 px-3.5' : 'gap-1.5 px-4'">
     <button
       v-for="(category, index) in props.categories"
       :key="category.id"
       type="button"
-      class="relative flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors"
-      :class="props.active === category.id ? 'bg-foreground text-background shadow-sm' : 'text-muted-foreground hover:bg-muted hover:text-foreground'"
+      class="relative flex shrink-0 items-center rounded-md py-1 text-xs transition-colors"
+      :class="[props.showCounts ? 'gap-1 px-2' : 'gap-1.5 px-2.5', props.active === category.id ? 'bg-foreground text-background shadow-sm' : 'text-muted-foreground hover:bg-muted hover:text-foreground']"
       @click="emit('select', category.id)"
     >
       <component :is="category.icon" class="h-3.5 w-3.5" />
       <span>{{ t(category.label) }}</span>
-      <span v-if="props.showCounts" class="rounded-full px-1.5 py-0.5 text-[10px] leading-none tabular-nums" :class="props.active === category.id ? 'bg-background/15' : 'bg-muted'" :title="(props.counts[category.id] || 0).toLocaleString()">{{ formatBadgeCount(props.counts[category.id]) }}</span>
+      <span v-if="props.showCounts" class="rounded-full px-1 py-0.5 text-[10px] leading-none tabular-nums" :class="props.active === category.id ? 'bg-background/15' : 'bg-muted'" :title="(props.counts[category.id] || 0).toLocaleString()">{{ formatBadgeCount(props.counts[category.id]) }}</span>
       <span
         v-if="props.showShortcutBadges && index < 9"
         data-category-shortcut-badge
@@ -57,10 +57,9 @@ function formatBadgeCount(count: number | undefined): string {
         {{ index + 1 }}
       </span>
     </button>
-    <div class="ml-auto hidden shrink-0 items-center gap-2 pl-3 text-[11px] text-muted-foreground lg:flex">
-      <span
-        ><kbd class="rounded bg-muted px-1.5 py-0.5">{{ categoryShortcutHint }}</kbd> {{ t("quickOpen.switchCategory") }}</span
-      >
+    <div class="ml-auto hidden shrink-0 items-center gap-1.5 pl-2 text-[11px] text-muted-foreground lg:flex" :title="`${categoryShortcutHint} ${t('quickOpen.switchCategory')}`">
+      <kbd class="rounded bg-muted px-1.5 py-0.5">{{ categoryShortcutHint }}</kbd>
+      <span v-if="!props.showCounts">{{ t("quickOpen.switchCategory") }}</span>
     </div>
   </div>
 </template>
