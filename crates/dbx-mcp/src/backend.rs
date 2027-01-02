@@ -4912,6 +4912,9 @@ mod tests {
                     "/api/auth/check" => json!({"authenticated": true, "required": false, "setup_required": false}),
                     "/api/app-settings/mcp-policy" => v1,
                     "/api/app-settings/mcp-access-policy" => v2,
+                    "/api/app-settings/data-masking-policy" => {
+                        serde_json::to_value(dbx_core::mcp_masking::DataMaskingPolicy::default()).unwrap()
+                    }
                     "/api/connection/list" => json!([{
                         "id": "redis", "name": "redis", "db_type": "redis", "host": "localhost",
                         "port": 6379, "username": "", "password": "", "database": "0", "ssl": false

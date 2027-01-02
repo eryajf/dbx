@@ -1114,7 +1114,7 @@ fn mask_error_in_strict_text_fallback(
     if !masker.is_strict_mode_for_sql(db_type, active_database, sql) {
         return false;
     }
-    let first = sql.trim_start().split_whitespace().next().unwrap_or_default();
+    let first = sql.split_whitespace().next().unwrap_or_default();
     first.eq_ignore_ascii_case("SELECT") || first.eq_ignore_ascii_case("WITH")
 }
 
@@ -3381,6 +3381,7 @@ impl DbxMcpServer {
             .map_err(|error| backend_tool_error("DATA_MASKING_POLICY_UNAVAILABLE", error))
     }
 
+    #[allow(clippy::result_large_err)]
     async fn compile_target_masker(
         &self,
         connection_id: &str,
@@ -3391,6 +3392,7 @@ impl DbxMcpServer {
         Ok((masking_policy, masker))
     }
 
+    #[allow(clippy::result_large_err)]
     async fn compile_target_masker_with_policy(
         &self,
         masking_policy: &dbx_core::mcp_masking::DataMaskingPolicy,

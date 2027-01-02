@@ -2012,6 +2012,7 @@ fn analyze_select_lineage(
         if prefix_cols.len() + suffix_cols.len() <= result_columns.len() {
             let mut middle_known_by_name = HashMap::<String, SqlColumnLineage>::new();
             let mut middle_opaque_refs = Vec::<(Option<String>, Option<String>, String)>::new();
+            let mut middle_table_bindings = Vec::<TableSourceBinding>::new();
             for seg in &segments[first_gap_idx..=last_gap_idx] {
                 match seg {
                     ProjectionSegment::Known(cols) => {
@@ -2048,7 +2049,15 @@ fn analyze_select_lineage(
                             push_unique_scope(&mut middle_opaque_refs, r.clone());
                         }
                     }
-                    ProjectionSegment::SingleTableGap(_) => {}
+                    ProjectionSegment::SingleTableGap(binding) => {
+                        if !middle_table_bindings.iter().any(|existing| {
+                            existing.database.as_deref().map(str::to_ascii_lowercase)
+                                == binding.database.as_deref().map(str::to_ascii_lowercase)
+                                && existing.table.eq_ignore_ascii_case(&binding.table)
+                        }) {
+                            middle_table_bindings.push(binding.clone());
+                        }
+                    }
                 }
             }
 
@@ -2060,19 +2069,58 @@ fn analyze_select_lineage(
             }
             for col_name in &result_columns[columns.len()..middle_end] {
                 if let Some(known) = middle_known_by_name.get(&col_name.to_lowercase()) {
-                    let mut cloned = known.clone();
-                    cloned.result_name = col_name.clone();
-                    columns.push(cloned);
-                } else if !middle_opaque_refs.is_empty() {
+                    if middle_table_bindings.is_empty() && middle_opaque_refs.is_empty() {
+                        let mut cloned = known.clone();
+                        cloned.result_name = col_name.clone();
+                        columns.push(cloned);
+                    } else {
+                        let mut scopes = Vec::new();
+                        collect_scopes_from_lineage(known, &mut scopes);
+                        for r in &middle_opaque_refs {
+                            push_unique_scope(&mut scopes, r.clone());
+                        }
+                        for binding in &middle_table_bindings {
+                            push_unique_scope(
+                                &mut scopes,
+                                (binding.database.clone(), Some(binding.table.clone()), col_name.clone()),
+                            );
+                        }
+                        let referenced_columns = scopes.iter().map(|(_, tbl, c)| (tbl.clone(), c.clone())).collect();
+                        columns.push(SqlColumnLineage {
+                            result_name: col_name.clone(),
+                            source_database: None,
+                            source_table: None,
+                            source_column: None,
+                            referenced_columns,
+                            referenced_column_scopes: scopes,
+                            is_direct: false,
+                            is_pure_count: false,
+                            is_constant: false,
+                            disable_value_scan_fallback: true,
+                        });
+                    }
+                } else if !middle_opaque_refs.is_empty() || !middle_table_bindings.is_empty() {
+                    let mut candidate_scopes = middle_opaque_refs.clone();
+                    for binding in &middle_table_bindings {
+                        push_unique_scope(
+                            &mut candidate_scopes,
+                            (binding.database.clone(), Some(binding.table.clone()), col_name.clone()),
+                        );
+                    }
                     let referenced_columns =
-                        middle_opaque_refs.iter().map(|(_, tbl, c)| (tbl.clone(), c.clone())).collect();
+                        candidate_scopes.iter().map(|(_, tbl, c)| (tbl.clone(), c.clone())).collect();
+                    // When all middle gaps are base-table wildcards (no opaque derived/CTE refs),
+                    // keep `source_column = Some(col_name)` so `CompiledMasker` preserves exact
+                    // direct masking actions (e.g. `PartialMask` / `EmailMask`) while still
+                    // conservatively checking table-scoped custom rules across all candidate tables.
+                    let preserve_direct = middle_opaque_refs.is_empty();
                     columns.push(SqlColumnLineage {
                         result_name: col_name.clone(),
                         source_database: None,
                         source_table: None,
-                        source_column: None,
+                        source_column: preserve_direct.then(|| col_name.clone()),
                         referenced_columns,
-                        referenced_column_scopes: middle_opaque_refs.clone(),
+                        referenced_column_scopes: candidate_scopes,
                         is_direct: false,
                         is_pure_count: false,
                         is_constant: false,
@@ -2585,10 +2633,10 @@ impl Visitor for ExprRefCollector<'_> {
                 }
             }
             Expr::Value(value) => match &value.value {
-                sqlparser::ast::Value::SingleQuotedString(s) | sqlparser::ast::Value::DoubleQuotedString(s) => {
-                    if literal_contains_builtin_pii_pattern(s) {
-                        self.has_sensitive_literal = true;
-                    }
+                sqlparser::ast::Value::SingleQuotedString(s) | sqlparser::ast::Value::DoubleQuotedString(s)
+                    if literal_contains_builtin_pii_pattern(s) =>
+                {
+                    self.has_sensitive_literal = true;
                 }
                 _ => {}
             },
@@ -2684,8 +2732,8 @@ fn builtin_regexes() -> &'static BuiltinRegexes {
 /// Guard against masking boolean, temporal, or statistical/status derived columns.
 pub fn is_builtin_false_positive_column(column_name: &str, data_type: Option<&str>) -> bool {
     if let Some(dtype) = data_type.map(|t| t.trim().to_ascii_lowercase()) {
-        if !dtype.is_empty() {
-            if dtype == "bool"
+        if !dtype.is_empty()
+            && (dtype == "bool"
                 || dtype == "boolean"
                 || dtype == "bit"
                 || dtype == "bit(1)"
@@ -2694,10 +2742,9 @@ pub fn is_builtin_false_positive_column(column_name: &str, data_type: Option<&st
                 || dtype == "time"
                 || dtype.starts_with("datetime")
                 || dtype.starts_with("timestamp")
-                || dtype == "year"
-            {
-                return true;
-            }
+                || dtype == "year")
+        {
+            return true;
         }
     }
 
@@ -3035,7 +3082,8 @@ impl ScopeRuleView {
 
     /// Match a single field/column against custom + built-in column rules.
     /// Priority:
-    /// 1. Table-scoped custom rules (when `source_table` matches `table_pattern`)
+    /// 1. Table-scoped custom rules (when `source_table` matches `table_pattern`, or
+    ///    conservatively for non-`Allow` rules when `source_table` is genuinely unknown)
     /// 2. Global (unscoped-table) custom rules
     /// 3. Enabled built-in rules (with false-positive guards)
     fn match_column_rule(
@@ -3044,6 +3092,17 @@ impl ScopeRuleView {
         source_column: Option<&str>,
         result_column: &str,
         data_type: Option<&str>,
+    ) -> Option<(String, String, McpMaskingAction)> {
+        self.match_column_rule_with_options(source_table, source_column, result_column, data_type, true)
+    }
+
+    fn match_column_rule_with_options(
+        &self,
+        source_table: Option<&str>,
+        source_column: Option<&str>,
+        result_column: &str,
+        data_type: Option<&str>,
+        conservative_unknown_table: bool,
     ) -> Option<(String, String, McpMaskingAction)> {
         if !self.active {
             return None;
@@ -3074,6 +3133,26 @@ impl ScopeRuleView {
                 if candidates.iter().any(|col| custom_column_matches(&rule.matcher, col)) {
                     return Some((rule.rule_tag.clone(), rule.label.clone(), rule.action.clone()));
                 }
+            }
+        } else if conservative_unknown_table {
+            // Source table attribution is unavailable (e.g. unparseable SQL or tabular/JSON result
+            // without table metadata). Conservatively evaluate non-`Allow` table-scoped custom
+            // rules so a rule like `users.buyer_memo` cannot be bypassed; never let a table-scoped
+            // `Allow` exemption whitelist an unknown table.
+            let mut best: Option<(u8, String, String, McpMaskingAction)> = None;
+            for rule in &self.table_scoped_custom_rules {
+                if matches!(rule.action, McpMaskingAction::Allow) {
+                    continue;
+                }
+                if candidates.iter().any(|col| custom_column_matches(&rule.matcher, col)) {
+                    let rank = masking_action_severity_rank(&rule.action);
+                    if best.as_ref().is_none_or(|(best_rank, ..)| rank > *best_rank) {
+                        best = Some((rank, rule.rule_tag.clone(), rule.label.clone(), rule.action.clone()));
+                    }
+                }
+            }
+            if let Some((_, rule_tag, label, action)) = best {
+                return Some((rule_tag, label, action));
             }
         }
 
@@ -3836,13 +3915,23 @@ impl CompiledMasker {
             }
 
             // Computed expressions referencing protected base columns (e.g. `CONCAT(u.phone, '-bak') AS info`
-            // or `JSON_OBJECT('card_no', card_no, 'secret_value', secret_value) AS card_secret_json`) MUST be
-            // evaluated BEFORE direct alias matching so a weaker alias rule (e.g. `PartialMask` or `Allow`)
-            // can never override a stronger rule (`FixedReplace`, `RemoveColumn`, `BlockQuery`) on a source column.
+            // or `JSON_OBJECT('card_no', card_no, 'secret_value', secret_value) AS card_secret_json`) and
+            // multi-table wildcard columns (`SELECT * FROM users JOIN orders`) MUST be evaluated BEFORE
+            // direct alias matching so a weaker alias rule (e.g. `PartialMask` or `Allow`) can never
+            // override a stronger rule (`FixedReplace`, `RemoveColumn`, `BlockQuery`) on a source column.
+            let mut resolved_multi_candidate_tables = false;
             if let Some(lineage) = col_lineage.filter(|l| !l.is_direct) {
+                let preserve_direct_action = lineage.source_column.is_some();
+                let all_refs_have_table = !lineage.referenced_column_scopes.is_empty()
+                    && lineage
+                        .referenced_column_scopes
+                        .iter()
+                        .all(|(_, tbl, _)| tbl.as_deref().is_some_and(|t| !t.is_empty()));
                 let mut seen_refs = BTreeSet::new();
                 let mut matched_refs: Vec<(String, String, McpMaskingAction, ScopeRuleView)> = Vec::new();
+                let mut any_ref_view_active = false;
                 if !lineage.referenced_column_scopes.is_empty() {
+                    let ref_col_type = preserve_direct_action.then_some(col_type).flatten();
                     for (ref_db, ref_table, ref_col) in &lineage.referenced_column_scopes {
                         let dedup_key = (
                             ref_db.as_deref().unwrap_or("").to_ascii_lowercase(),
@@ -3853,8 +3942,11 @@ impl CompiledMasker {
                             continue;
                         }
                         let ref_view = resolve_db_view(ref_db.as_deref(), &mut views_by_db);
+                        if ref_view.active {
+                            any_ref_view_active = true;
+                        }
                         if let Some(hit) =
-                            ref_view.match_column_rule(ref_table.as_deref(), Some(ref_col), ref_col, None)
+                            ref_view.match_column_rule(ref_table.as_deref(), Some(ref_col), ref_col, ref_col_type)
                         {
                             match hit.2 {
                                 McpMaskingAction::BlockQuery => {
@@ -3869,6 +3961,13 @@ impl CompiledMasker {
                                 }
                             }
                         }
+                    }
+                    if preserve_direct_action && !any_ref_view_active {
+                        plans.push(ColumnPlan::Allow);
+                        continue;
+                    }
+                    if preserve_direct_action && all_refs_have_table {
+                        resolved_multi_candidate_tables = true;
                     }
                 } else {
                     for (ref_table, ref_col) in &lineage.referenced_columns {
@@ -3910,28 +4009,37 @@ impl CompiledMasker {
                     }
                     // Also fold any stricter rule matched on the output alias itself (never allowing alias `Allow`
                     // to bypass a protected referenced column).
-                    if let Some((alias_tag, alias_label, alias_action)) =
-                        col_view.match_column_rule(source_table, source_col, col_name, col_type)
-                    {
-                        match alias_action {
-                            McpMaskingAction::BlockQuery => {
-                                return Err(MaskingError::RuleBlocked {
-                                    column: col_name.clone(),
-                                    rule_label: alias_label,
-                                });
+                    if !resolved_multi_candidate_tables {
+                        if let Some((alias_tag, alias_label, alias_action)) = col_view.match_column_rule_with_options(
+                            source_table,
+                            source_col,
+                            col_name,
+                            col_type,
+                            !all_refs_have_table,
+                        ) {
+                            match alias_action {
+                                McpMaskingAction::BlockQuery => {
+                                    return Err(MaskingError::RuleBlocked {
+                                        column: col_name.clone(),
+                                        rule_label: alias_label,
+                                    });
+                                }
+                                McpMaskingAction::RemoveColumn
+                                | McpMaskingAction::FixedReplace { .. }
+                                | McpMaskingAction::StableHash => {
+                                    matched_refs.push((alias_tag, alias_label, alias_action, col_view.clone()));
+                                }
+                                _ => {}
                             }
-                            McpMaskingAction::RemoveColumn
-                            | McpMaskingAction::FixedReplace { .. }
-                            | McpMaskingAction::StableHash => {
-                                matched_refs.push((alias_tag, alias_label, alias_action, col_view.clone()));
-                            }
-                            _ => {}
                         }
                     }
                     if let Some((rule_tag, _, _, _)) =
                         matched_refs.iter().find(|(_, _, action, _)| matches!(action, McpMaskingAction::RemoveColumn))
                     {
                         plans.push(ColumnPlan::Remove { rule_tag: rule_tag.clone() });
+                    } else if preserve_direct_action {
+                        let (rule_tag, action, ref_view) = select_strongest_direct_action(matched_refs);
+                        plans.push(ColumnPlan::Apply { rule_tag, action, fallback_value_scan: false, view: ref_view });
                     } else if matched_refs.len() == 1
                         && !lineage.disable_value_scan_fallback
                         && can_fallback_value_scan_computed_ref(&matched_refs[0].0, &matched_refs[0].2)
@@ -3958,30 +4066,40 @@ impl CompiledMasker {
                 }
             }
 
-            // Direct match on `(source_table, source_col, result_col)` under `col_view`
-            if let Some((rule_tag, label, action)) =
-                col_view.match_column_rule(source_table, source_col, col_name, col_type)
-            {
-                match action {
-                    McpMaskingAction::BlockQuery => {
-                        return Err(MaskingError::RuleBlocked { column: col_name.clone(), rule_label: label });
+            // Direct match on `(source_table, source_col, result_col)` under `col_view`.
+            // Skip when `resolved_multi_candidate_tables` is true because every candidate base table
+            // was already evaluated above; falling through with `source_table: None` would falsely
+            // trigger unrelated table-scoped custom rules.
+            if !resolved_multi_candidate_tables {
+                let conservative_unknown_table = !col_lineage.is_some_and(|l| l.is_constant);
+                if let Some((rule_tag, label, action)) = col_view.match_column_rule_with_options(
+                    source_table,
+                    source_col,
+                    col_name,
+                    col_type,
+                    conservative_unknown_table,
+                ) {
+                    match action {
+                        McpMaskingAction::BlockQuery => {
+                            return Err(MaskingError::RuleBlocked { column: col_name.clone(), rule_label: label });
+                        }
+                        McpMaskingAction::RemoveColumn => {
+                            plans.push(ColumnPlan::Remove { rule_tag });
+                        }
+                        McpMaskingAction::Allow => {
+                            plans.push(ColumnPlan::Allow);
+                        }
+                        other => {
+                            plans.push(ColumnPlan::Apply {
+                                rule_tag,
+                                action: other,
+                                fallback_value_scan: false,
+                                view: col_view,
+                            });
+                        }
                     }
-                    McpMaskingAction::RemoveColumn => {
-                        plans.push(ColumnPlan::Remove { rule_tag });
-                    }
-                    McpMaskingAction::Allow => {
-                        plans.push(ColumnPlan::Allow);
-                    }
-                    other => {
-                        plans.push(ColumnPlan::Apply {
-                            rule_tag,
-                            action: other,
-                            fallback_value_scan: false,
-                            view: col_view,
-                        });
-                    }
+                    continue;
                 }
-                continue;
             }
 
             let inspect_view = if col_view.active { col_view } else { fallback_view.clone() };
@@ -4772,6 +4890,32 @@ fn can_fallback_value_scan_computed_ref(rule_tag: &str, action: &McpMaskingActio
 
 /// Deterministically merge masking actions when a computed expression references multiple sensitive columns
 /// or any non-value-scannable rule (order-independent: `FixedReplace` > `StableHash` > collapsed `FixedReplace`).
+fn masking_action_severity_rank(action: &McpMaskingAction) -> u8 {
+    match action {
+        McpMaskingAction::BlockQuery => 6,
+        McpMaskingAction::RemoveColumn => 5,
+        McpMaskingAction::FixedReplace { .. } => 4,
+        McpMaskingAction::StableHash => 3,
+        McpMaskingAction::EmailMask => 2,
+        McpMaskingAction::PartialMask { .. } => 1,
+        McpMaskingAction::Allow => 0,
+    }
+}
+
+fn select_strongest_direct_action(
+    matched_refs: Vec<(String, String, McpMaskingAction, ScopeRuleView)>,
+) -> (String, McpMaskingAction, ScopeRuleView) {
+    let mut best: Option<(u8, String, McpMaskingAction, ScopeRuleView)> = None;
+    for (rule_tag, _label, action, view) in matched_refs {
+        let rank = masking_action_severity_rank(&action);
+        if best.as_ref().is_none_or(|(best_rank, ..)| rank > *best_rank) {
+            best = Some((rank, rule_tag, action, view));
+        }
+    }
+    let (_, rule_tag, action, view) = best.expect("matched_refs is non-empty");
+    (rule_tag, action, view)
+}
+
 fn select_strongest_computed_action(
     matched_refs: Vec<(String, String, McpMaskingAction, ScopeRuleView)>,
 ) -> (String, McpMaskingAction, ScopeRuleView) {
@@ -6716,5 +6860,128 @@ mod tests {
             )
             .unwrap();
         assert_eq!(qr16_exempt.rows[0], vec![json!("10086"), json!("Passw0rd!2024")]);
+    }
+
+    #[test]
+    fn table_scoped_custom_rules_apply_to_multi_table_stars_and_unknown_source_tables() {
+        let mut policy = McpMaskingPolicy::default();
+        policy.enabled = true;
+        policy.custom_rules = vec![
+            McpCustomMaskingRule {
+                id: "users-memo".into(),
+                name: Some("Users buyer memo".into()),
+                enabled: true,
+                scope_mode: McpMaskingRuleScopeMode::All,
+                scopes: Vec::new(),
+                skip_scopes: Vec::new(),
+                table_pattern: Some("users".into()),
+                match_mode: McpMaskingMatchMode::ColumnWildcard,
+                pattern: "buyer_memo".into(),
+                action: McpMaskingAction::PartialMask { prefix_keep: 2, suffix_keep: 2, mask_char: '*' },
+            },
+            McpCustomMaskingRule {
+                id: "allow-public-phone".into(),
+                name: Some("Allow public_logs phone".into()),
+                enabled: true,
+                scope_mode: McpMaskingRuleScopeMode::All,
+                scopes: Vec::new(),
+                skip_scopes: Vec::new(),
+                table_pattern: Some("public_logs".into()),
+                match_mode: McpMaskingMatchMode::ColumnWildcard,
+                pattern: "phone".into(),
+                action: McpMaskingAction::Allow,
+            },
+        ];
+
+        let masker = CompiledMasker::compile(&policy, "prod-mysql", Some("shop"), None).unwrap();
+
+        // 1. `SELECT * FROM users JOIN orders` must apply `users.buyer_memo` (preserving PartialMask)
+        let mut join_star = sample_query_result(
+            vec!["id", "buyer_memo", "phone"],
+            vec!["bigint", "varchar", "varchar"],
+            vec![vec![json!(1), json!("VIP-SECRET-99"), json!("13800138000")]],
+        );
+        masker
+            .mask_tabular_with_context(
+                &mut join_star,
+                TabularMaskContext {
+                    sql: Some("SELECT * FROM users JOIN orders ON users.id = orders.user_id"),
+                    db_type: Some(DatabaseType::Mysql),
+                    active_database: Some("shop"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(join_star.rows[0][1], json!("VI*********99"));
+        assert_eq!(join_star.rows[0][2], json!("138****8000"));
+
+        // 2. `SELECT u.*, o.* FROM users u JOIN orders o` also applies `users.buyer_memo`
+        let mut qualified_multi_star = sample_query_result(
+            vec!["id", "buyer_memo", "order_no"],
+            vec!["bigint", "varchar", "varchar"],
+            vec![vec![json!(1), json!("VIP-SECRET-99"), json!("ORD-1001")]],
+        );
+        masker
+            .mask_tabular_with_context(
+                &mut qualified_multi_star,
+                TabularMaskContext {
+                    sql: Some("SELECT u.*, o.* FROM users u JOIN orders o ON u.id = o.user_id"),
+                    db_type: Some(DatabaseType::Mysql),
+                    active_database: Some("shop"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(qualified_multi_star.rows[0][1], json!("VI*********99"));
+        assert_eq!(qualified_multi_star.rows[0][2], json!("ORD-1001"));
+
+        // 3. `SELECT * FROM payments JOIN orders` (neither table is `users`) must NOT falsely trigger `users.buyer_memo`
+        let mut other_join = sample_query_result(
+            vec!["id", "buyer_memo"],
+            vec!["bigint", "varchar"],
+            vec![vec![json!(1), json!("NORMAL-ORDER-NOTE")]],
+        );
+        masker
+            .mask_tabular_with_context(
+                &mut other_join,
+                TabularMaskContext {
+                    sql: Some("SELECT * FROM payments JOIN orders ON payments.order_id = orders.id"),
+                    db_type: Some(DatabaseType::Mysql),
+                    active_database: Some("shop"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(other_join.rows[0][1], json!("NORMAL-ORDER-NOTE"));
+
+        // 4. `SELECT * FROM public_logs JOIN orders` must NOT let `public_logs.phone -> Allow` bypass `orders.phone`
+        let mut allow_vs_mask = sample_query_result(
+            vec!["id", "phone"],
+            vec!["bigint", "varchar"],
+            vec![vec![json!(1), json!("13800138000")]],
+        );
+        masker
+            .mask_tabular_with_context(
+                &mut allow_vs_mask,
+                TabularMaskContext {
+                    sql: Some("SELECT * FROM public_logs JOIN orders ON public_logs.id = orders.id"),
+                    db_type: Some(DatabaseType::Mysql),
+                    active_database: Some("shop"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(allow_vs_mask.rows[0][1], json!("138****8000"));
+
+        // 5. Unknown source table (`sql: None`, `default_source_table: None`) conservatively masks `users.buyer_memo`
+        //    and NEVER lets table-scoped `Allow` (`public_logs.phone`) whitelist an unknown table's `phone`.
+        let mut unknown_source = sample_query_result(
+            vec!["buyer_memo", "phone"],
+            vec!["varchar", "varchar"],
+            vec![vec![json!("VIP-SECRET-99"), json!("13800138000")]],
+        );
+        masker.mask_tabular_with_context(&mut unknown_source, TabularMaskContext::default()).unwrap();
+        assert_eq!(unknown_source.rows[0][0], json!("VI*********99"));
+        assert_eq!(unknown_source.rows[0][1], json!("138****8000"));
     }
 }

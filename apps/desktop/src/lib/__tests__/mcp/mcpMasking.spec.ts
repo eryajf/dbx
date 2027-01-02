@@ -5,6 +5,7 @@ import {
   countStaleMaskingBindings,
   describeCustomRuleTarget,
   evaluateTabularPreview,
+  extractSqlCandidateTables,
   forkUnifiedPolicyToPerChannel,
   formatCustomRuleCompactTarget,
   isDatabasePatternAllowedByConnectionScope,
@@ -673,5 +674,92 @@ describe("mcpMasking model & isomorphic evaluation engine", () => {
     });
     expect(exemptDepth.exempt).toBe(true);
     expect(exemptDepth.strictBlockedReason).toBeNull();
+  });
+
+  it("enforces table-scoped custom rules for multi-table SQL previews, unknown source tables, and lookbehind-free value boundaries", async () => {
+    expect(
+      extractSqlCandidateTables(`
+        -- FROM ignored_comment_table
+        WITH temp_cte AS (SELECT * FROM shop.users)
+        SELECT * FROM temp_cte
+        JOIN \`shop\`.\`orders\` o ON temp_cte.id = o.user_id
+        WHERE note != 'FROM ignored_string_table'
+      `),
+    ).toEqual(["users", "orders"]);
+
+    const policy = normalizeDataMaskingPolicy({
+      enabled: true,
+      applyToMcp: true,
+      applyToAiChat: true,
+      builtinRules: normalizeMcpMaskingPolicy(null).builtinRules.map((r) => (r.id === "id_card" ? { ...r, enabled: false } : r)),
+      customRules: [
+        {
+          id: "users-memo",
+          name: "Users buyer memo",
+          enabled: true,
+          scopeMode: "all",
+          scopes: [],
+          skipScopes: [],
+          tablePattern: "users",
+          matchMode: "column_wildcard",
+          pattern: "buyer_memo",
+          action: { type: "partial_mask", prefixKeep: 2, suffixKeep: 2, maskChar: "*" },
+        },
+        {
+          id: "allow-public-phone",
+          name: "Allow public_logs phone",
+          enabled: true,
+          scopeMode: "all",
+          scopes: [],
+          skipScopes: [],
+          tablePattern: "public_logs",
+          matchMode: "column_wildcard",
+          pattern: "phone",
+          action: { type: "allow" },
+        },
+      ],
+    });
+
+    // 1. Multi-table JOIN SQL without tableMeta applies `users.buyer_memo` and preserves PartialMask
+    const joinMasked = maskTabularRowsForChannel(policy, "ai_chat", "conn-1", "shop", ["id", "buyer_memo", "phone"], [[1, "VIP-SECRET-99", "13800138000"]], null, undefined, "SELECT * FROM users JOIN orders ON users.id = orders.user_id");
+    expect(joinMasked.blocked).toBe(false);
+    expect(joinMasked.rows[0]).toEqual([1, "VI*********99", "138****8000"]);
+
+    // 2. Non-matching multi-table JOIN does NOT falsely mask `buyer_memo`
+    const otherJoinMasked = maskTabularRowsForChannel(policy, "ai_chat", "conn-1", "shop", ["id", "buyer_memo"], [[1, "NORMAL-ORDER-NOTE"]], null, undefined, "SELECT * FROM payments JOIN orders ON payments.order_id = orders.id");
+    expect(otherJoinMasked.rows[0]).toEqual([1, "NORMAL-ORDER-NOTE"]);
+
+    // 3. Completely unknown table (`sourceTable: null`, `sourceSql: null`) conservatively masks `users.buyer_memo`
+    //    and never lets table-scoped `Allow` (`public_logs.phone`) bypass built-in phone masking
+    const unknownMasked = maskTabularRowsForChannel(policy, "ai_chat", "conn-1", "shop", ["buyer_memo", "phone"], [["VIP-SECRET-99", "13800138000"]], null);
+    expect(unknownMasked.rows[0]).toEqual(["VI*********99", "138****8000"]);
+
+    // 4. End-to-end `buildAiContext` for a SQL query tab without `tableMeta`
+    const result: QueryResult = {
+      columns: ["id", "buyer_memo", "phone"],
+      columnTypes: ["bigint", "varchar", "varchar"],
+      rows: [[1, "VIP-SECRET-99", "13800138000"]],
+      executionTimeMs: 5,
+    };
+    const aiCtx = await buildAiContext(
+      {
+        connectionId: "conn-1",
+        database: "shop",
+        sql: "SELECT * FROM users JOIN orders ON users.id = orders.user_id",
+        result,
+      },
+      fakeConnection("conn-1", "Prod MySQL"),
+      { includeQueryResult: true, includeSchema: false, dataMaskingPolicy: policy },
+    );
+    expect(aiCtx.lastResultPreview).toContain('buyer_memo="VI*********99"');
+    expect(aiCtx.lastResultPreview).toContain('phone="138****8000"');
+    expect(aiCtx.lastResultPreview).not.toContain("VIP-SECRET-99");
+
+    // 5. Lookbehind-free digit boundaries & ID-card exclusion in `maskTextForChannel`
+    const scrubbed = maskTextForChannel(policy, "ai_chat", "conn-1", "shop", "order=913800138000 tel=13800138000 id=44030119951212002X card=4532111122220366");
+    expect(scrubbed).toContain("order=913800138000");
+    expect(scrubbed).toContain("tel=138****8000");
+    expect(scrubbed).toContain("id=44030119951212002X");
+    expect(scrubbed).toContain("card=4532********0366");
   });
 });

@@ -1124,7 +1124,7 @@ export async function buildAiContext(
       : options.selections
     : undefined;
   const maskedLastError = rawLastError !== undefined && aiMaskingActive && maskingPolicy ? maskTextForChannel(maskingPolicy, "ai_chat", tab.connectionId, database, rawLastError, precomputedHashes) : rawLastError;
-  const maskedResultPreview = shouldIncludePreview ? formatResultPreview(tab.result, aiMaskingActive ? maskingPolicy : undefined, tab.connectionId, database, tab.tableMeta?.tableName ?? null, precomputedHashes) : undefined;
+  const maskedResultPreview = shouldIncludePreview ? formatResultPreview(tab.result, aiMaskingActive ? maskingPolicy : undefined, tab.connectionId, database, tab.tableMeta?.tableName ?? null, precomputedHashes, tab.sql ?? null) : undefined;
 
   return {
     connectionId: tab.connectionId,
@@ -1318,12 +1318,12 @@ function extractLastError(result?: QueryResult): string | undefined {
   return result.rows[0]?.[0] == null ? undefined : String(result.rows[0][0]);
 }
 
-function formatResultPreview(result?: QueryResult, maskingPolicy?: DataMaskingPolicy, connectionId = "", database = "", sourceTable: string | null = null, stableHashes?: Readonly<Record<string, string>>): string | undefined {
+function formatResultPreview(result?: QueryResult, maskingPolicy?: DataMaskingPolicy, connectionId = "", database = "", sourceTable: string | null = null, stableHashes?: Readonly<Record<string, string>>, sourceSql: string | null = null): string | undefined {
   if (!result || isQueryExecutionErrorResult(result) || !result.rows.length) return undefined;
   let columns = result.columns;
   let previewRows = result.rows.slice(0, 5);
   if (maskingPolicy && resolveChannelMaskingProfile(maskingPolicy, "ai_chat").enabled) {
-    const masked = maskTabularRowsForChannel(maskingPolicy, "ai_chat", connectionId, database, columns, previewRows, sourceTable, stableHashes);
+    const masked = maskTabularRowsForChannel(maskingPolicy, "ai_chat", connectionId, database, columns, previewRows, sourceTable, stableHashes, sourceSql);
     if (masked.blocked) {
       return "[Result preview omitted by data masking policy]";
     }

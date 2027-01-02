@@ -995,10 +995,142 @@ const CREDENTIAL_KV_REGEX = /\b(password|passwd|pwd|secret|secret_key|api_key|ap
 
 const BUILTIN_VALUE_REGEXES: Partial<Record<McpBuiltinRuleId, RegExp>> = {
   email: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
-  id_card: /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?!\d)/g,
-  bank_card: /(?<!\d)(?:62|4\d|5[1-5])\d{14,17}(?!\d)/g,
-  phone: /(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)/g,
+  id_card: /[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?!\d)/g,
+  bank_card: /(?:62|4\d|5[1-5])\d{14,17}(?!\d)/g,
+  phone: /(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)/g,
 };
+
+function isPrecededByDigit(text: string, offset: number): boolean {
+  if (offset <= 0) return false;
+  const code = text.charCodeAt(offset - 1);
+  return code >= 48 && code <= 57;
+}
+
+function replaceDigitBounded(text: string, rx: RegExp, transform: (matched: string) => string, shouldSkip?: (source: string, offset: number, matched: string) => boolean): { text: string; hit: boolean } {
+  let hit = false;
+  const next = text.replace(new RegExp(rx.source, rx.flags), (m, offset: number) => {
+    if (isPrecededByDigit(text, offset) || shouldSkip?.(text, offset, m)) return m;
+    hit = true;
+    return transform(m);
+  });
+  return { text: next, hit };
+}
+
+function maskingActionSeverityRank(action: McpMaskingAction): number {
+  switch (action.type) {
+    case "block_query":
+      return 6;
+    case "remove_column":
+      return 5;
+    case "fixed_replace":
+      return 4;
+    case "stable_hash":
+      return 3;
+    case "email_mask":
+      return 2;
+    case "partial_mask":
+      return 1;
+    case "allow":
+    default:
+      return 0;
+  }
+}
+
+const SQL_CLAUSE_STOP_KEYWORDS = new Set([
+  "where",
+  "join",
+  "inner",
+  "left",
+  "right",
+  "full",
+  "cross",
+  "natural",
+  "straight_join",
+  "on",
+  "using",
+  "group",
+  "order",
+  "limit",
+  "offset",
+  "having",
+  "union",
+  "intersect",
+  "except",
+  "set",
+  "values",
+  "into",
+  "window",
+  "qualify",
+  "fetch",
+  "for",
+  "select",
+  "lateral",
+  "unnest",
+  "dual",
+  "only",
+]);
+
+function stripSqlIdentifierQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith("`") && trimmed.endsWith("`")) || (trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Lightweight, lookbehind-free extractor of candidate physical table names from a SQL query
+ * (used by frontend preview masking when `tableMeta` is absent, e.g. ad-hoc SQL query tabs).
+ */
+export function extractSqlCandidateTables(sql?: string | null): string[] {
+  if (!sql || !sql.trim()) return [];
+  // Strip block comments, line comments, and single-quoted string literals so identifiers inside
+  // comments/strings do not pollute candidate tables.
+  const cleaned = sql
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/--[^\r\n]*/g, " ")
+    .replace(/'(?:''|\\.|[^'\\])*'/g, " '' ");
+
+  const cteNames = new Set<string>();
+  const cteRx = /\b(?:with(?:\s+recursive)?|,)\s*([`"[]?[A-Za-z_][\w$-]*[`"\]]?)\s*(?:\([^)]*\)\s*)?as\s*\(/gi;
+  let cteMatch: RegExpExecArray | null;
+  while ((cteMatch = cteRx.exec(cleaned)) !== null) {
+    const name = stripSqlIdentifierQuotes(cteMatch[1] ?? "").toLowerCase();
+    if (name) cteNames.add(name);
+  }
+
+  const tables: string[] = [];
+  const seen = new Set<string>();
+  const pushTableRef = (rawQualified: string) => {
+    const parts = rawQualified.split(".").map(stripSqlIdentifierQuotes).filter(Boolean);
+    const leaf = parts[parts.length - 1];
+    if (!leaf) return;
+    const lower = leaf.toLowerCase();
+    if (SQL_CLAUSE_STOP_KEYWORDS.has(lower) || cteNames.has(lower) || seen.has(lower)) return;
+    seen.add(lower);
+    tables.push(leaf);
+  };
+
+  const identSeg = `(?:[\`"[]?[A-Za-z_][\\w$-]*[\`"\\]]?)`;
+  const qualifiedIdent = `${identSeg}(?:\\.${identSeg})*`;
+  const fromJoinRx = new RegExp(`\\b(?:from|join)\\s+(?:only\\s+)?(${qualifiedIdent})`, "gi");
+  let match: RegExpExecArray | null;
+  while ((match = fromJoinRx.exec(cleaned)) !== null) {
+    if (match[1]) pushTableRef(match[1]);
+    // Also check comma-joined tables immediately after `FROM t1 [alias], t2 [alias]`
+    const rest = cleaned.slice(fromJoinRx.lastIndex);
+    const commaListRx = new RegExp(`^(?:\\s+(?:as\\s+)?${identSeg})?\\s*,\\s*(${qualifiedIdent})`, "i");
+    let cursor = rest;
+    while (true) {
+      const nextComma = commaListRx.exec(cursor);
+      if (!nextComma || !nextComma[1]) break;
+      pushTableRef(nextComma[1]);
+      cursor = cursor.slice(nextComma[0].length);
+    }
+  }
+
+  return tables;
+}
 
 const EXACT_CHINESE_ID_CARD_REGEX = /^[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx]$/;
 
@@ -1183,7 +1315,7 @@ export function evaluateTabularPreview(
     return fallbackTargetDb;
   };
 
-  const matchCol = (targetDb: string, sourceTable: string | null, sourceCol: string | null, resultCol: string, dataType?: string) => {
+  const matchCol = (targetDb: string, sourceTable: string | null, sourceCol: string | null, resultCol: string, dataType?: string, conservativeUnknownTable = true) => {
     const { tableScopedCustom, globalCustom, activeBuiltin } = getScopeRules(targetDb);
     const candidates: string[] = [];
     if (masking.resolveSqlSourceColumns && sourceCol) candidates.push(sourceCol);
@@ -1200,6 +1332,27 @@ export function evaluateTabularPreview(
             action: rule.action,
           };
         }
+      }
+    } else if (conservativeUnknownTable && !sourceTable) {
+      let bestRule: McpCustomMaskingRule | null = null;
+      let bestRank = 0;
+      for (const rule of tableScopedCustom) {
+        if (rule.action.type === "allow") continue;
+        if (candidates.some((col) => customColumnMatches(rule, col))) {
+          const rank = maskingActionSeverityRank(rule.action);
+          if (rank > bestRank) {
+            bestRank = rank;
+            bestRule = rule;
+          }
+        }
+      }
+      if (bestRule) {
+        return {
+          key: `custom:${bestRule.id}`,
+          kind: "custom" as const,
+          label: labelFor("custom", bestRule.id, bestRule.name || formatCustomRuleCompactTarget(bestRule)),
+          action: bestRule.action,
+        };
       }
     }
 
@@ -1240,7 +1393,10 @@ export function evaluateTabularPreview(
     let fallbackValueScan = false;
 
     let hit: ReturnType<typeof matchCol> = null;
+    let resolvedMultiCandidateTables = false;
     if (masking.resolveSqlSourceColumns && lin && !lin.isDirect) {
+      const preserveDirectAction = Boolean(lin.sourceColumn);
+      const allRefsHaveTable = Boolean(lin.referencedColumnScopes?.length && lin.referencedColumnScopes.every(([, refTable]) => Boolean(refTable)));
       type RefMatch = { targetDb: string; hit: NonNullable<ReturnType<typeof matchCol>> };
       const seenRefs = new Set<string>();
       const matchedRefs: RefMatch[] = [];
@@ -1250,20 +1406,26 @@ export function evaluateTabularPreview(
           if (seenRefs.has(dedupKey)) continue;
           seenRefs.add(dedupKey);
           const effectiveRefDb = refDb || colDb;
-          const refHit = matchCol(effectiveRefDb, refTable, refCol, refCol, undefined);
+          const refHit = matchCol(effectiveRefDb, refTable, refCol, refCol, preserveDirectAction ? colType : undefined);
           if (refHit && refHit.action.type !== "allow") {
             matchedRefs.push({ targetDb: effectiveRefDb, hit: refHit });
           }
+        }
+        if (preserveDirectAction && allRefsHaveTable) {
+          resolvedMultiCandidateTables = true;
         }
       } else if (lin.referencedColumns?.length) {
         for (const [refTable, refCol] of lin.referencedColumns) {
           const dedupKey = `\0${(refTable ?? "").toLowerCase()}\0${refCol.toLowerCase()}`;
           if (seenRefs.has(dedupKey)) continue;
           seenRefs.add(dedupKey);
-          const refHit = matchCol(colDb, refTable, refCol, refCol, undefined);
+          const refHit = matchCol(colDb, refTable, refCol, refCol, preserveDirectAction ? colType : undefined);
           if (refHit && refHit.action.type !== "allow") {
             matchedRefs.push({ targetDb: colDb, hit: refHit });
           }
+        }
+        if (preserveDirectAction && lin.referencedColumns.every(([refTable]) => Boolean(refTable))) {
+          resolvedMultiCandidateTables = true;
         }
       }
 
@@ -1273,9 +1435,11 @@ export function evaluateTabularPreview(
           colDb = blockMatch.targetDb;
           hit = blockMatch.hit;
         } else if (!lin.isPureCount) {
-          const aliasHit = matchCol(colDb, sourceTable, sourceCol, colName, colType);
-          if (aliasHit && (aliasHit.action.type === "block_query" || aliasHit.action.type === "remove_column" || aliasHit.action.type === "fixed_replace" || aliasHit.action.type === "stable_hash")) {
-            matchedRefs.push({ targetDb: colDb, hit: aliasHit });
+          if (!resolvedMultiCandidateTables) {
+            const aliasHit = matchCol(colDb, sourceTable, sourceCol, colName, colType, !allRefsHaveTable);
+            if (aliasHit && (aliasHit.action.type === "block_query" || aliasHit.action.type === "remove_column" || aliasHit.action.type === "fixed_replace" || aliasHit.action.type === "stable_hash")) {
+              matchedRefs.push({ targetDb: colDb, hit: aliasHit });
+            }
           }
           const aliasBlockMatch = matchedRefs.find((entry) => entry.hit.action.type === "block_query");
           const removeMatch = matchedRefs.find((entry) => entry.hit.action.type === "remove_column");
@@ -1285,6 +1449,18 @@ export function evaluateTabularPreview(
           } else if (removeMatch) {
             colDb = removeMatch.targetDb;
             hit = removeMatch.hit;
+          } else if (preserveDirectAction) {
+            let bestRank = 0;
+            let chosen = matchedRefs[0];
+            for (const entry of matchedRefs) {
+              const rank = maskingActionSeverityRank(entry.hit.action);
+              if (rank > bestRank) {
+                bestRank = rank;
+                chosen = entry;
+              }
+            }
+            colDb = chosen.targetDb;
+            hit = chosen.hit;
           } else if (matchedRefs.length === 1 && !lin.disableValueScanFallback && canFallbackValueScanComputedRef(matchedRefs[0].hit.key, matchedRefs[0].hit.action)) {
             colDb = matchedRefs[0].targetDb;
             fallbackValueScan = true;
@@ -1307,8 +1483,8 @@ export function evaluateTabularPreview(
         }
       }
     }
-    if (!hit && !(lin && !lin.isDirect && lin.isPureCount)) {
-      hit = matchCol(colDb, sourceTable, sourceCol, colName, colType);
+    if (!hit && !resolvedMultiCandidateTables && !(lin && !lin.isDirect && lin.isPureCount)) {
+      hit = matchCol(colDb, sourceTable, sourceCol, colName, colType, !lin?.isConstant);
     }
 
     colTargetDbs.push(colDb);
@@ -1413,14 +1589,14 @@ export function evaluateTabularPreview(
 
       if (rule.id === "bank_card") {
         const bankRx = BUILTIN_VALUE_REGEXES.bank_card!;
-        let bankHit = false;
-        const current = text;
-        text = current.replace(new RegExp(bankRx.source, bankRx.flags), (m, offset: number) => {
-          if (isChineseIdCardAt(current, offset, offset + m.length)) return m;
-          bankHit = true;
-          return applyMaskingActionToString(m, rule.action, hashLookup);
-        });
-        if (bankHit) {
+        const replaced = replaceDigitBounded(
+          text,
+          bankRx,
+          (m) => applyMaskingActionToString(m, rule.action, hashLookup),
+          (source, offset, m) => isChineseIdCardAt(source, offset, offset + m.length),
+        );
+        text = replaced.text;
+        if (replaced.hit) {
           hitLabel ??= labelFor("builtin", rule.id, rule.id);
           hitKey ??= `builtin:${rule.id}`;
         }
@@ -1429,9 +1605,9 @@ export function evaluateTabularPreview(
 
       const rx = BUILTIN_VALUE_REGEXES[rule.id];
       if (!rx) continue;
-      const clone = new RegExp(rx.source, rx.flags);
-      if (clone.test(text)) {
-        text = text.replace(new RegExp(rx.source, rx.flags), (m) => applyMaskingActionToString(m, rule.action, hashLookup));
+      const replaced = replaceDigitBounded(text, rx, (m) => applyMaskingActionToString(m, rule.action, hashLookup));
+      text = replaced.text;
+      if (replaced.hit) {
         hitLabel ??= labelFor("builtin", rule.id, rule.id);
         hitKey ??= `builtin:${rule.id}`;
       }
@@ -1592,10 +1768,17 @@ function collectHashCandidatesFromUnknown(val: unknown, out: Set<string>, limit 
         // plain string
       }
     }
-    for (const rx of [CREDENTIAL_TOKEN_REGEX, BUILTIN_VALUE_REGEXES.email!, BUILTIN_VALUE_REGEXES.id_card!, BUILTIN_VALUE_REGEXES.bank_card!, BUILTIN_VALUE_REGEXES.phone!]) {
+    for (const [rx, digitBounded] of [
+      [CREDENTIAL_TOKEN_REGEX, false],
+      [BUILTIN_VALUE_REGEXES.email!, false],
+      [BUILTIN_VALUE_REGEXES.id_card!, true],
+      [BUILTIN_VALUE_REGEXES.bank_card!, true],
+      [BUILTIN_VALUE_REGEXES.phone!, true],
+    ] as const) {
       const clone = new RegExp(rx.source, rx.flags);
       let m: RegExpExecArray | null;
       while ((m = clone.exec(val)) !== null && out.size < limit) {
+        if (digitBounded && isPrecededByDigit(val, m.index)) continue;
         if (m[0]) out.add(m[0]);
       }
     }
@@ -1742,11 +1925,19 @@ export function maskTextForChannel(masking: Partial<McpMaskingPolicy> | null | u
       });
       continue;
     }
+    if (rule.id === "bank_card") {
+      const bankRx = BUILTIN_VALUE_REGEXES.bank_card!;
+      text = replaceDigitBounded(
+        text,
+        bankRx,
+        (m) => applyMaskingActionToString(m, rule.action, stableHashes),
+        (source, offset, m) => isChineseIdCardAt(source, offset, offset + m.length),
+      ).text;
+      continue;
+    }
     const rx = BUILTIN_VALUE_REGEXES[rule.id];
     if (!rx) continue;
-    if (new RegExp(rx.source, rx.flags).test(text)) {
-      text = text.replace(new RegExp(rx.source, rx.flags), (m) => applyMaskingActionToString(m, rule.action, stableHashes));
-    }
+    text = replaceDigitBounded(text, rx, (m) => applyMaskingActionToString(m, rule.action, stableHashes)).text;
   }
 
   return text;
@@ -1766,11 +1957,14 @@ export function maskTabularRowsForChannel(
   rows: readonly unknown[][],
   sourceTable?: string | null,
   stableHashes?: Readonly<Record<string, string>>,
+  sourceSql?: string | null,
 ): { columns: string[]; rows: unknown[][]; blocked: boolean } {
   const profile = resolveChannelMaskingProfile(masking, channel);
   if (!profile.enabled) {
     return { columns: [...columns], rows: rows.map((r) => [...r]), blocked: false };
   }
+  const explicitTable = sourceTable?.trim() || null;
+  const candidateTables = explicitTable ? [explicitTable] : extractSqlCandidateTables(sourceSql);
   const preview = evaluateTabularPreview(
     { ...profile, strictMode: false },
     connectionId,
@@ -1779,14 +1973,39 @@ export function maskTabularRowsForChannel(
       columns: [...columns],
       columnTypes: columns.map(() => ""),
       rows: rows.map((r) => [...r]),
-      columnLineages: columns.map((name) => ({
-        resultName: name,
-        sourceTable: sourceTable ?? null,
-        sourceColumn: sourceTable ? name : null,
-        isDirect: Boolean(sourceTable),
-        isPureCount: false,
-        isConstant: false,
-      })),
+      columnLineages: columns.map((name) => {
+        if (candidateTables.length === 1) {
+          return {
+            resultName: name,
+            sourceTable: candidateTables[0],
+            sourceColumn: name,
+            isDirect: true,
+            isPureCount: false,
+            isConstant: false,
+          };
+        }
+        if (candidateTables.length > 1) {
+          return {
+            resultName: name,
+            sourceTable: null,
+            sourceColumn: name,
+            referencedColumns: candidateTables.map((tbl): [string | null, string] => [tbl, name]),
+            referencedColumnScopes: candidateTables.map((tbl): [string | null, string | null, string] => [null, tbl, name]),
+            isDirect: false,
+            isPureCount: false,
+            isConstant: false,
+            disableValueScanFallback: true,
+          };
+        }
+        return {
+          resultName: name,
+          sourceTable: null,
+          sourceColumn: null,
+          isDirect: false,
+          isPureCount: false,
+          isConstant: false,
+        };
+      }),
       executionTimeMs: 0,
     },
     undefined,
